@@ -1,0 +1,8 @@
+.work/
+__pycache__/
+*.pyc
+output*.jsonl
+dev/out/
+dev/corpus/
+dev/corpus_*
+output.jsonl

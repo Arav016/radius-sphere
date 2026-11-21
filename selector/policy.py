@@ -1,0 +1,73 @@
+"""Verify-or-include decision for one commit (shared by main.py and dev/eval.py).
+
+Including a test costs its RECORDED seconds in simulated time (when it lands
+on the busiest worker) plus worker overhead. Running it here costs its ACTUAL
+CPU seconds, plus a fixed overhead per verification run, and the score is
+charged for both. Some tests are cheaper to run than to include (their
+recorded time includes a process pool we avoid). Most are not.
+
+decide() tries verifying the k cheapest-to-run candidates (k = 0..n) and keeps
+the k with the lowest expected cost, where with probability p_pass every
+verified test passes and with 1 - p_pass they are all assumed to fail.
+Nothing here looks at what kind of change the commit is.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from . import pack
+
+
+@dataclass
+class Costs:
+    overhead_s: float  # fixed CPU of one verification run
+    p_pass: float  # prior that a verified candidate set has no failure
+    max_run_s: float  # never run a test whose own CPU estimate exceeds this
+
+
+def bits(mask: int) -> list[int]:
+    out = []
+    while mask:
+        low = mask & -mask
+        out.append(low.bit_length() - 1)
+        mask ^= low
+    return out
+
+
+def _sim(numbers: list[int], duration_ms: dict[int, int]) -> float:
+    return pack.cost_ms(pack.pack(numbers, duration_ms), duration_ms) / 1000
+
+
+def decide(base: list[int], light: list[int], duration_ms: dict[int, int],
+           run_s: dict[int, float], costs: Costs) -> tuple[list[int], list[int]]:
+    """Return (include, verify): include goes straight into the answer,
+    verify gets run and only its failures are added."""
+    include = list(base)
+    runnable = []
+    for n in light:
+        if run_s.get(n, 1e9) > costs.max_run_s:
+            include.append(n)
+        else:
+            runnable.append(n)
+    if not runnable:
+        return include, []
+    runnable.sort(key=lambda n: (run_s.get(n, 1e9), n))
+    everything = _sim(include + runnable, duration_ms)
+    best_k, best_cost = 0, everything
+    cpu = costs.overhead_s
+    # Evaluate prefixes; for large sets sample k to keep this cheap.
+    n = len(runnable)
+    ks = range(1, n + 1) if n <= 60 else sorted({*range(1, 21), *range(20, n + 1, max(1, n // 40)), n})
+    prefix_cpu = [0.0]
+    for x in runnable:
+        prefix_cpu.append(prefix_cpu[-1] + run_s.get(x, 1e9))
+    for k in ks:
+        rest = runnable[k:]
+        if_pass = _sim(include + rest, duration_ms)
+        expected = cpu + prefix_cpu[k] + costs.p_pass * if_pass + (1 - costs.p_pass) * everything
+        if expected < best_cost:
+            best_k, best_cost = k, expected
+    if best_k == 0:
+        return include + runnable, []
+    return include + runnable[best_k:], runnable[:best_k]
