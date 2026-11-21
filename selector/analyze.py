@@ -67,6 +67,48 @@ def _dump(node: ast.AST) -> str:
     return ast.dump(node, annotate_fields=False, include_attributes=False)
 
 
+_PARSED: dict = {}
+
+
+def parse(src: bytes | str, filename: str = "<unknown>") -> ast.Module:
+    """ast.parse with a small cache: one commit parses the same old/new file
+    several times. Callers must not mutate the tree."""
+    key = (filename, src)
+    tree = _PARSED.get(key)
+    if tree is None:
+        tree = ast.parse(src, filename=filename)
+        if len(_PARSED) > 16:
+            _PARSED.clear()
+        _PARSED[key] = tree
+    return tree
+
+
+def same_tree(a, b) -> bool:
+    """_dump(a) == _dump(b), without building the strings: same node types,
+    same fields, leaf values equal and of the same type (1 vs True vs 1.0
+    differ), positions ignored. Stops at the first difference."""
+    stack = [(a, b)]
+    AST = ast.AST
+    while stack:
+        x, y = stack.pop()
+        tx = type(x)
+        if tx is not type(y):
+            return False
+        if isinstance(x, AST):
+            for name in x._fields:
+                stack.append((getattr(x, name, None), getattr(y, name, None)))
+        elif tx is list:
+            if len(x) != len(y):
+                return False
+            stack.extend(zip(x, y))
+        elif tx is float:
+            if repr(x) != repr(y):
+                return False
+        elif x != y:
+            return False
+    return True
+
+
 def build_units(tree: ast.Module) -> Unit:
     root = Unit((), "module", tree, 1, 10**9, 1)
 
@@ -209,15 +251,15 @@ def analyze_python(path: str, old: bytes, new: bytes, changed_old: set[int],
     positions in old coordinates. changed_new: added new lines. replaced_new:
     the subset of added lines that sit next to removed lines (replacements)."""
     try:
-        new_tree = ast.parse(new, filename=path)
+        new_tree = parse(new, path)
     except (SyntaxError, ValueError) as error:
         return [Finding("syntax_error", path, why=f"does not compile: {error}")]
     try:
-        old_tree = ast.parse(old, filename=path)
+        old_tree = parse(old, path)
     except (SyntaxError, ValueError):
         return [Finding("global", path, why="pristine file does not parse")]
 
-    if _dump(old_tree) == _dump(new_tree):
+    if same_tree(old_tree, new_tree):
         return []  # comments / formatting only
 
     old_root, new_root = build_units(old_tree), build_units(new_tree)
@@ -228,7 +270,7 @@ def analyze_python(path: str, old: bytes, new: bytes, changed_old: set[int],
         a, b = old_units.get(key), new_units.get(key)
         if a is None or b is None:
             return True
-        return _dump(a.node) != _dump(b.node)
+        return not same_tree(a.node, b.node)
 
     def body_lines(u: Unit) -> frozenset[int]:
         return frozenset(range(u.body_start, u.end + 1))
@@ -316,3 +358,114 @@ def analyze_python(path: str, old: bytes, new: bytes, changed_old: set[int],
                     findings.append(Finding("function", path, body_lines(u), func=u.start,
                                             why="compile-level change"))
     return findings
+
+
+_SWAPS = {frozenset({ast.Is, ast.Eq}), frozenset({ast.IsNot, ast.NotEq})}
+
+
+def op_swaps(old_tree: ast.AST, new_tree: ast.AST) -> list[tuple[int, int, int]] | None:
+    """If the two trees differ ONLY in comparison operators swapped between
+    `is`/`==` or `is not`/`!=`, return those sites as (line, col, op index) of
+    the old Compare node. None when anything else differs (or nothing does)."""
+    sites: list[tuple[int, int, int]] = []
+
+    def same(a, b) -> bool:
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, ast.AST):
+            for name in a._fields:
+                va, vb = getattr(a, name, None), getattr(b, name, None)
+                if isinstance(a, ast.Compare) and name == "ops":
+                    if len(va) != len(vb):
+                        return False
+                    for i, (x, y) in enumerate(zip(va, vb)):
+                        if type(x) is not type(y):
+                            if frozenset({type(x), type(y)}) not in _SWAPS:
+                                return False
+                            sites.append((a.lineno, a.col_offset, i))
+                    continue
+                if not same(va, vb):
+                    return False
+            return True
+        if isinstance(a, list):
+            return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+        return a == b  # leaf values of identical type (so 1 vs True is a difference)
+
+    if not same(old_tree, new_tree) or not sites:
+        return None
+    return sites
+
+
+# -- comparison mutations (weak-mutation equivalence) ---------------------------
+
+_SINGLETON_CONSTS = (None, True, False, Ellipsis)
+
+
+def _literal(node: ast.AST):
+    """(True, value) for a literal operand (constant, signed number, tuple or
+    frozenset-like set of literals); (False, None) otherwise."""
+    if isinstance(node, (ast.Constant, ast.Tuple, ast.UnaryOp)) or isinstance(node, ast.Set):
+        try:
+            return True, ast.literal_eval(node)
+        except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+            return False, None
+    return False, None
+
+
+def compare_changes(old_tree: ast.AST, new_tree: ast.AST) -> list[tuple] | None:
+    """If the two trees differ ONLY inside comparisons, return the changed
+    comparisons; None when anything else differs (or nothing does).
+
+    Items:
+      ("op", line, col, i, old_op, new_op)    operator i of a chained comparison
+                                              changed, operands identical
+      ("cmp", line, col, old_node, new_node)  single-operator comparison whose
+                                              operator and/or literal operands
+                                              changed; other operands identical
+    (line, col) locate the old Compare node, as the value/type profile does."""
+    out: list[tuple] = []
+
+    def compare(a: ast.Compare, b: ast.Compare) -> bool:
+        if len(a.ops) != len(b.ops):
+            return False
+        mark = len(out)
+        if len(a.ops) == 1:
+            changed = type(a.ops[0]) is not type(b.ops[0])
+            for x, y in ((a.left, b.left), (a.comparators[0], b.comparators[0])):
+                inner = len(out)
+                if same(x, y):
+                    continue
+                del out[inner:]
+                lx, vx = _literal(x)
+                ly, vy = _literal(y)
+                if not (lx and ly):
+                    del out[mark:]
+                    return False
+                changed = True
+            if changed:
+                out.append(("cmp", a.lineno, a.col_offset, a, b))
+            return True
+        operands_a = [a.left, *a.comparators]
+        operands_b = [b.left, *b.comparators]
+        if not all(same(x, y) for x, y in zip(operands_a, operands_b)):
+            del out[mark:]
+            return False
+        for i, (x, y) in enumerate(zip(a.ops, b.ops)):
+            if type(x) is not type(y):
+                out.append(("op", a.lineno, a.col_offset, i, type(x), type(y)))
+        return True
+
+    def same(a, b) -> bool:
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, ast.Compare):
+            return compare(a, b)
+        if isinstance(a, ast.AST):
+            return all(same(getattr(a, n, None), getattr(b, n, None)) for n in a._fields)
+        if isinstance(a, list):
+            return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+        return a == b
+
+    if not same(old_tree, new_tree) or not out:
+        return None
+    return out

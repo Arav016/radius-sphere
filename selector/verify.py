@@ -214,18 +214,22 @@ def _child_env(farm: Path, extra: dict) -> None:
 
 
 def fork_tests(farm: Path, test_ids: list[str], test_files: list[str],
-               per_test_timeout: float) -> int:
+               per_test_timeout: float, subsets: dict | None = None) -> int:
     """Start a child that runs the tests; returns its pid. Results land in
-    farm/.br_out.json (read them with read_result)."""
+    farm/.br_out.json (read them with read_result). subsets: {nodeid:
+    {"method", "attr", "keep"}} runs a looped test on part of its queries."""
     select = farm / ".br_select"
     select.write_text("\n".join(test_ids))
+    extra = {"BR_SELECT": str(select), "BR_OUT": str(farm / ".br_out.json")}
+    if subsets:
+        extra["BR_SUBSET"] = json.dumps(subsets)
     pid = os.fork()
     if pid:
         return pid
     try:
         signal.signal(signal.SIGINT, signal.SIG_DFL)
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
-        _child_env(farm, {"BR_SELECT": str(select), "BR_OUT": str(farm / ".br_out.json")})
+        _child_env(farm, extra)
         import pytest
         import br_verify
 

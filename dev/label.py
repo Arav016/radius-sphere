@@ -53,6 +53,13 @@ def file_level_affected(patch: Path, tests: list[dict]) -> set[str] | None:
     directory of) any file the patch changes. None = cannot tell, run all.
     Coarse on purpose: this only skips tests with no contact at all."""
     global _MAPS
+    only = os.environ.get("LABEL_ONLY_JSON")
+    if only:
+        # {commit id: [test ids]}: ground truth restricted to a superset the
+        # caller vouches for (e.g. what the previous, validated rule selects)
+        table = json.loads(Path(only).read_text())
+        if patch.stem in table:
+            return set(table[patch.stem])
     path = os.environ.get("LABEL_SKIP_MAP")
     if not path:
         return None
@@ -67,6 +74,17 @@ def file_level_affected(patch: Path, tests: list[dict]) -> set[str] | None:
     except Exception:
         return None
     mask = 0
+    if os.environ.get("LABEL_LINE_LEVEL") == "1":
+        # Only tests that executed a changed line can be affected by an edit
+        # confined to the inside of one expression (validation corpora only).
+        for fp in fps:
+            if not fp.path.startswith("sqlglot/") or not fp.path.endswith(".py"):
+                return None
+            lines = fp.changed_old_lines()
+            if not lines:
+                return None
+            mask |= m.lines(fp.path, lines)
+        return {t["id"] for t in tests if mask >> t["number"] & 1}
     for fp in fps:
         for p in fp.paths:
             name = p.rsplit("/", 1)[-1]

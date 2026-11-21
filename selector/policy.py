@@ -39,20 +39,48 @@ def _sim(numbers: list[int], duration_ms: dict[int, int]) -> float:
     return pack.cost_ms(pack.pack(numbers, duration_ms), duration_ms) / 1000
 
 
+def choose(plan, maps, duration_ms: dict[int, int], costs: Costs, unknown: int = 0):
+    """Per-commit decision shared by main.py and dev/eval.py.
+    Returns (include, verify, subsets): subsets maps a looped giant test that
+    is to be verified to the mask of its queries to run."""
+    candidates = plan.candidates
+    if candidates or plan.certain:
+        candidates |= unknown
+    base = bits(plan.certain)
+    rest = bits(candidates & ~plan.certain)
+    if plan.unverifiable:
+        return sorted(base + rest), [], {}
+    run_s = maps.run_s
+    subsets = {}
+    for n, q in plan.split.items():
+        if q == -1 or (plan.whole | plan.certain | unknown) >> n & 1 or not candidates >> n & 1:
+            continue
+        subsets[n] = q
+    if subsets:
+        run_s = dict(run_s)
+        for n, q in subsets.items():
+            run_s[n] = maps.split[n].cost(q)
+    include, verify = decide(base, rest, duration_ms, run_s, costs, uncapped=set(subsets))
+    return sorted(include), verify, {n: q for n, q in subsets.items() if n in verify}
+
+
 def decide(base: list[int], light: list[int], duration_ms: dict[int, int],
-           run_s: dict[int, float], costs: Costs) -> tuple[list[int], list[int]]:
+           run_s: dict[int, float], costs: Costs, uncapped=frozenset()) -> tuple[list[int], list[int]]:
     """Return (include, verify): include goes straight into the answer,
     verify gets run and only its failures are added."""
     include = list(base)
     runnable = []
     for n in light:
-        if run_s.get(n, 1e9) > costs.max_run_s:
+        if n not in uncapped and run_s.get(n, 1e9) > costs.max_run_s:
             include.append(n)
         else:
             runnable.append(n)
     if not runnable:
         return include, []
-    runnable.sort(key=lambda n: (run_s.get(n, 1e9), n))
+    # Best value first: recorded seconds an inclusion costs per CPU second a
+    # run costs. Every prefix length is still tried, so "verify everything"
+    # (which can empty the answer) is always considered.
+    runnable.sort(key=lambda n: (-duration_ms.get(n, 0) / max(run_s.get(n, 1e9), 1e-3), n))
     everything = _sim(include + runnable, duration_ms)
     best_k, best_cost = 0, everything
     cpu = costs.overhead_s

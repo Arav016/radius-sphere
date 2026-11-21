@@ -16,7 +16,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import analyze, patchset
+from . import analyze, equiv, patchset
 from .maps import Maps
 
 PYTEST_CONFIG_FILES = {"pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}
@@ -33,6 +33,24 @@ class Plan:
     # Modules whose import-time code changed: import them on the patched tree;
     # if one fails, every test that imports it fails.
     import_check: dict[str, str] = field(default_factory=dict)  # module name -> path
+    # Looped giant tests (maps.split): tests selected for a reason that cannot
+    # be narrowed to particular queries, and for the rest the queries reached.
+    whole: int = 0
+    split: dict[int, int] = field(default_factory=dict)  # test -> query mask (-1 = all)
+    # Class-level changes (selector/attrs.py can narrow them): the tests they
+    # contributed, what candidates/whole were without them, whether every one
+    # is in sqlglot/, and (path, first line) of functions whose code changed.
+    def_mask: int = 0
+    base_candidates: int = 0
+    base_whole: int = 0
+    defs_in_package: bool = True
+    changed_lines: dict = field(default_factory=dict)  # path -> old lines in function bodies
+    def_targets: list = field(default_factory=list)  # ("module:Class.Qual" | None, names)
+
+    def narrow_definitions(self, mask: int) -> None:
+        self.candidates = self.base_candidates | mask
+        self.whole = self.base_whole | mask
+        self.def_mask = mask
 
 
 def module_name(path: str) -> str:
@@ -136,6 +154,8 @@ class Selector:
             except Exception as error:  # noqa: BLE001 - never crash on one file
                 plan.everything = True
                 plan.reasons.append(f"{fp.path}: internal error {type(error).__name__}: {error}")
+        plan.base_candidates, plan.base_whole = plan.candidates, plan.whole
+        self._whole(plan, plan.def_mask)
         return plan
 
     def _read(self, path: str | None) -> bytes | None:
@@ -152,8 +172,7 @@ class Selector:
         if fp.binary:
             plan.unverifiable = True
             for p in fp.paths:
-                plan.candidates |= m.openers(p) | m.importers(p)
-                plan.candidates |= m.listers(posixpath.dirname(p))
+                self._whole(plan, m.openers(p) | m.importers(p) | m.listers(posixpath.dirname(p)))
             plan.reasons.append(f"{fp.path}: binary")
             if fp.path.endswith(".py") or posixpath.basename(fp.path) == "conftest.py":
                 plan.everything = True
@@ -173,10 +192,10 @@ class Selector:
         # Anyone who reads the file as data, or lists its directory when it
         # appears or disappears.
         for p in fp.paths:
-            plan.candidates |= m.openers(p)
+            self._whole(plan, m.openers(p))
         if fp.old_path != fp.new_path:
             for p in fp.paths:
-                plan.candidates |= m.listers(posixpath.dirname(p))
+                self._whole(plan, m.listers(posixpath.dirname(p)))
 
         is_py = fp.path.endswith(".py")
         if not is_py:
@@ -186,7 +205,7 @@ class Selector:
         if fp.old_path is None or fp.new_path is None or fp.old_path != fp.new_path:
             # Module added, removed or moved: whoever imported the old one.
             if fp.old_path is not None:
-                plan.candidates |= m.importers(fp.old_path)
+                self._whole(plan, m.importers(fp.old_path))
             if fp.new_path is not None:
                 try:
                     ast.parse(new or b"")
@@ -202,6 +221,9 @@ class Selector:
         if not findings:
             plan.reasons.append(f"{fp.path}: no semantic change")
             return
+        if self._equivalent_swaps(fp.path, old, new):
+            plan.reasons.append(f"{fp.path}: only comparisons changed, and they agree on every value the suite feeds them")
+            return
         old_tree = None
         for f in findings:
             if f.kind == "global":
@@ -210,28 +232,73 @@ class Selector:
             elif f.kind == "syntax_error":
                 imp = m.importers(fp.path)
                 plan.certain |= imp
+                plan.whole |= imp
                 plan.reasons.append(f"{fp.path}: syntax error -> {bin(imp).count('1')} importers")
             elif f.kind == "lines":
+                if f.func is not None:
+                    plan.changed_lines.setdefault(fp.path, set()).update(f.lines)
                 t = m.lines(fp.path, f.lines)
                 if f.func is not None:
                     called = m.called(fp.path, f.func)
                     if called is not None:
                         t &= called
                 plan.candidates |= t
+                self._split(plan, t, fp.path, f)
                 plan.reasons.append(f"{fp.path}: {f.why} -> {bin(t).count('1')}")
             elif f.kind == "function":
+                if f.func is not None:
+                    plan.changed_lines.setdefault(fp.path, set()).update(f.lines)
                 called = m.called(fp.path, f.func) if f.func is not None else None
                 t = called if called is not None else m.lines(fp.path, f.lines)
                 plan.candidates |= t
+                self._split(plan, t, fp.path, f)
                 plan.reasons.append(f"{fp.path}: {f.why} -> {bin(t).count('1')}")
             elif f.kind == "definition":
                 if old_tree is None:
-                    old_tree = ast.parse(old)
+                    old_tree = analyze.parse(old, fp.path)
                 if fp.path.startswith("sqlglot/"):
                     plan.import_check[module_name(fp.path)] = fp.path
                 t = self._definition(fp.path, old_tree, f)
-                plan.candidates |= t
+                plan.def_mask |= t
+                owner = f"{module_name(fp.path)}:{f.owner}" if f.owner else None
+                plan.def_targets.append((owner, frozenset(f.names)))
+                if not fp.path.startswith("sqlglot/"):
+                    plan.defs_in_package = False
                 plan.reasons.append(f"{fp.path}: definition {f.owner}.{sorted(f.names)} -> {bin(t).count('1')}")
+
+    def _equivalent_swaps(self, path: str, old: bytes, new: bytes) -> bool:
+        """True when the file's only changes are to comparisons, and at every
+        changed comparison everything the whole suite fed it (on the pinned
+        commit) gives the same result before and after: see selector/equiv.py.
+        A patched run then matches the pristine one step for step."""
+        if self.maps.types is None or self.maps.values is None or not path.startswith("sqlglot/"):
+            return False
+        try:
+            changes = analyze.compare_changes(analyze.parse(old, path), analyze.parse(new, path))
+        except (SyntaxError, ValueError, RecursionError):
+            return False
+        if not changes:
+            return False
+        return equiv.proven(path, changes, self.maps.types, self.maps.values)
+
+    @staticmethod
+    def _whole(plan: Plan, mask: int) -> None:
+        plan.candidates |= mask
+        plan.whole |= mask
+
+    def _split(self, plan: Plan, tests: int, path: str, f: analyze.Finding) -> None:
+        """For looped giant tests among `tests`, record which queries the
+        function-body change reaches. Nothing attributable means all."""
+        hit = tests & self.maps.split_mask
+        while hit:
+            low = hit & -hit
+            n = low.bit_length() - 1
+            hit ^= low
+            q = self.maps.split[n].queries_for(path, f.lines, f.func, f.kind)
+            if q == 0:
+                q = -1
+            prev = plan.split.get(n, 0)
+            plan.split[n] = -1 if (q == -1 or prev == -1) else prev | q
 
     def _tree(self, path: str):
         cache = self.__dict__.setdefault("_trees", {})

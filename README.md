@@ -17,6 +17,11 @@ For each test the plugin records:
 - the files it opened as data (fixtures, source read as text), the modules it imported and the directories it listed (audit hooks);
 - the sqlglot classes it instantiated, during import and during the test.
 
+Two more whole-suite recordings, each of one run on the pinned commit:
+
+- **Comparison profile** ([dev/type_probe.py](dev/type_probe.py)). Every `is`, `==`, `<`, `in` and so on in sqlglot is rewritten at import to record its operands: their types and, for plain builtin values, the outcome of every comparison operator on each pair actually compared (plus up to 48 distinct value pairs per site).
+- **Class-attribute reads** ([dev/attr_probe.py](dev/attr_probe.py)). Each test runs in its own forked process with every sqlglot and test module rewritten so that `obj.NAME` (for class-level names), `getattr`, `hasattr`, `vars`, `dir` and `__dict__` record which attribute was looked up, starting from which class. Also stored: a fingerprint of the value of every attribute of every sqlglot class after import ([selector/fingerprint.py](selector/fingerprint.py)).
+
 [dev/compile_map.py](dev/compile_map.py) compresses all of this into [map/blast_map.json.gz](map/blast_map.json.gz). The map also holds the class hierarchy and an index of references to module-level names. These are coverage, import and fixture maps of the pinned commit. The map is never keyed by patch or by kind of edit.
 
 ### At scoring time: per commit
@@ -27,6 +32,7 @@ For each test the plugin records:
    - **Insertion into a function:** tests that called the function.
    - **Change at class or module level** (constants, dict entries, decorators, new or removed methods): tests that instantiated the class, a subclass or a nested class; tests that called code in that scope; and tests that ran code referencing a changed module-level name, followed through re-exports.
    - **Only comments or formatting changed:** nothing beyond tests that read the file as text.
+   - **Only comparisons changed** (an operator, or a literal operand): if, at every changed comparison, every operand pair the suite fed it gives the same result before and after, no test can behave differently (weak mutation; [selector/equiv.py](selector/equiv.py)). Up to the first point where a patched run could differ from the pristine one the two are identical, and that point only ever sees recorded operands. `is` vs `==` is also proven from types alone: `None` against a class without its own `__eq__`, or two members of one Enum.
    - **Compile-level effects** (a name becomes local, a function becomes a generator): the whole function.
    - **File no longer compiles:** every importer fails.
    - **Fixtures and other data files:** the tests that opened them.
@@ -35,6 +41,7 @@ For each test the plugin records:
    - The patched tree is a symlink farm in `/tmp` that reuses the pristine precompiled bytecode.
    - sqlglot's spawn-based process pools run in-process, still pickling arguments and results.
    - DuckDB is capped to one thread. CPU is charged, and results don't depend on either setting.
+   Class-level changes worth more than about 4 s of tests are first **narrowed** ([selector/attrs.py](selector/attrs.py)). The patched tree is fingerprinted in a fresh interpreter, and the diff against the pinned commit lists every class attribute whose post-import value changed, including what metaclasses and class bodies derived from the edit. Only tests that read one of those attributes, through that class or a subclass, are kept. Anything the diff cannot vouch for keeps the old rule. That covers changed module-level data, added or removed classes, failed imports, uninstrumented names, method objects that changed without a matching code change, and reads during collection.
 4. **Include the heavy candidates** without running them. These are tests of a second or more, where running them here costs as much as including them.
 5. **Split the tests across workers** to minimize the busiest worker plus 2 s per worker ([selector/pack.py](selector/pack.py)).
 
@@ -54,7 +61,10 @@ Logs go to stderr. stdout is redirected to stderr until the answers are written 
 | `build_map.py`, `probe_plugin.py`, `class_tree.py`, `compile_map.py` | Build the map |
 | `label.py`, `outcomes_plugin.py` | Ground truth for a set of patches, from running the **full** suite on the patched tree |
 | `gen_corpus.py` | Synthetic commits (operator, constant and class-level edits, comments, fixtures, deleted or duplicated statements, new methods, defaults, docstrings, syntax errors, infinite loops, test-file edits, new or deleted files, docs), used only to measure misses and cost locally. The corpus is not part of the image. |
-| `eval.py` | Planner against labels, in seconds, on the host |
+| `eval.py` | Planner against labels, in seconds, on the host (`--attrs` also simulates class-level narrowing) |
+| `type_probe.py`, `add_types.py` | Comparison profile (types and values) into the map |
+| `attr_probe.py`, `add_attrs.py`, `fp_stability.py` | Per-test class-attribute reads and the pristine fingerprint into the map |
+| `gen_valcorpus.py`, `gen_classcorpus.py`, `attr_validate.py`, `check_narrow.py` | Validation commits for the equivalence and narrowing rules, labeled with `label.py` |
 | `run_sample.py` | Windows-friendly `make sample` |
 | `test_patchset.py`, `check_apply.py` | Patch applier against `git apply` |
 

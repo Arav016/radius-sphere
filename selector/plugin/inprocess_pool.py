@@ -36,7 +36,12 @@ class InProcessPoolExecutor(Executor):
             a, k = pickle.loads(pickle.dumps((args, kwargs)))
             result = fn(*a, **k)
             future.set_result(pickle.loads(pickle.dumps(result)))
-        except BaseException as error:  # noqa: BLE001 - delivered through the future
+        except Exception as error:  # noqa: BLE001 - delivered through the future
+            # Only ordinary exceptions go through the future. A timeout
+            # (pytest-timeout raises a BaseException in the main thread) or an
+            # interrupt must end the test, as it would with a real pool where
+            # the main thread is the one waiting; swallowing it here would let
+            # the next task loop again with no alarm left.
             future.set_exception(error)
         return future
 

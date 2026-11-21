@@ -28,6 +28,18 @@ class Maps:
         self.failed_pristine: list[int] = data["failed_pristine"]
         self.all = (1 << self.n) - 1
         self._descendants: dict[str, list[str]] | None = None
+        # Runtime types reaching each is / is not / == / != operand over the
+        # whole suite: {path: {"line:col": {operand index: [[type, identity_eq, enum]]}}}
+        self.types: dict | None = data.get("types")
+        # Values reaching each single-operator comparison (see selector/equiv.py)
+        self.values: dict | None = data.get("values")
+        # Per-test class-attribute reads + pristine fingerprint (selector/attrs.py)
+        self.attr: dict | None = data.get("attr")
+        # Looped giant tests mapped per query (test number -> SplitMap)
+        self.split: dict[int, SplitMap] = {int(k): SplitMap(v) for k, v in data.get("split", {}).items()}
+        self.split_mask = 0
+        for k in self.split:
+            self.split_mask |= 1 << k
 
     def _mask(self, i: int | None) -> int:
         if i is None:
@@ -128,3 +140,57 @@ class Maps:
     def classes_in_module(self, module: str) -> list[str]:
         prefix = module + ":"
         return [c for c in self.mro if c.startswith(prefix)]
+
+
+class SplitMap:
+    """Per-query map of one looped test (e.g. TPC-DS execution): which of its
+    queries reach a line or function. Code reached during import/setUpClass
+    is 'setup' and affects every query."""
+
+    ALL = -1
+
+    def __init__(self, d: dict):
+        self.nodeid: str = d["nodeid"]
+        self.method: str = d["method"]
+        self.attr: str = d["attr"]
+        self.n: int = d["n"]
+        self.setup_cpu: float = d["setup_cpu"]
+        self.q_cpu: list[float] = d["q_cpu"]
+        self._setup_lines = {f: set(v) for f, v in d["setup_lines"].items()}
+        self._setup_calls = {f: set(v) for f, v in d["setup_calls"].items()}
+        self._lines: dict[str, dict[str, int]] = d["lines"]
+        self._calls: dict[str, dict[str, int]] = d["calls"]
+        self._sets = [int(s, 16) for s in d["sets"]]
+
+    def queries_for(self, path: str, lines, func: int | None, kind: str) -> int:
+        """Query mask a function-body change can affect, or ALL when the change
+        reaches setup code or cannot be attributed to particular queries."""
+        lines = set(lines)
+        if lines & self._setup_lines.get(path, set()):
+            return self.ALL
+        if kind == "function" and (func is None or func in self._setup_calls.get(path, ())):
+            return self.ALL
+        called = None
+        if func is not None:
+            i = self._calls.get(path, {}).get(str(func))
+            called = 0 if i is None else self._sets[i]
+        if kind == "function":
+            if called is None:
+                return self.ALL
+            return called
+        table = self._lines.get(path, {})
+        q = 0
+        for ln in lines:
+            i = table.get(str(ln))
+            if i is not None:
+                q |= self._sets[i]
+        if called is not None:
+            q &= called
+        return q
+
+    def cost(self, qmask: int) -> float:
+        total = self.setup_cpu
+        for i in range(self.n):
+            if qmask >> i & 1:
+                total += self.q_cpu[i]
+        return total

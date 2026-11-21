@@ -80,8 +80,6 @@ def main() -> int:
             except Exception:  # noqa: BLE001
                 log(f"{p.stem}: planning crashed\n{traceback.format_exc()}")
                 plan = Plan(everything=True)
-            if not plan.everything and (plan.candidates or plan.certain):
-                plan.candidates |= unknown
             plans[p.stem] = plan
             log(f"{p.stem}: {'; '.join(plan.reasons)[:400]}")
 
@@ -94,29 +92,33 @@ def main() -> int:
             return out
 
         costs = policy.Costs(OVERHEAD_S, P_PASS, MAX_RUN_S)
+        if maps.attr:
+            try:
+                narrow_definitions(plans, maps, duration_ms, verify, start)
+            except Exception:  # noqa: BLE001 - keep the plans as they are
+                log(f"definition narrowing crashed\n{traceback.format_exc()}")
         jobs = []
         for cid, plan in plans.items():
             if plan.everything:
                 answers[cid] = all_numbers
                 continue
-            base = bits(plan.certain)
-            rest = bits(plan.candidates & ~plan.certain)
-            if plan.unverifiable:
-                include, to_verify = base + rest, []
-            else:
-                include, to_verify = policy.decide(base, rest, duration_ms, maps.run_s, costs)
-            answers[cid] = sorted(include)
+            include, to_verify, subsets = policy.choose(plan, maps, duration_ms, costs, unknown)
+            answers[cid] = include
             verify_mask = 0
             for n in to_verify:
                 verify_mask |= 1 << n
             if not plan.unverifiable and (to_verify or plan.import_check):
-                jobs.append((cid, verify_mask))
+                jobs.append((cid, verify_mask, subsets))
+            if subsets:
+                log(f"{cid}: verifying {len(subsets)} looped test(s) on a query subset: "
+                    + ", ".join(f"{by_number[n]['id'].rsplit('::', 1)[1]}[{bin(q).count('1')}"
+                                f"/{maps.split[n].n}]" for n, q in subsets.items()))
 
         clock = verify.Clock(BUDGET - (time.monotonic() - start))
-        jobs.sort(key=lambda job: -sum(maps.run_s.get(n, 1.0) for n in bits(job[1])))
+        jobs.sort(key=lambda job: -sum(maps.run_s.get(n, 1.0) for n in bits(job[1]) if n not in job[2]))
 
         third_party = set()
-        for cid, mask in jobs:
+        for cid, mask, _subsets in jobs:
             files = {by_number[n]["file"] for n in bits(mask)}
             if files & {"tests/test_optimizer.py", "tests/test_executor.py"}:
                 third_party.add("duckdb")
@@ -156,6 +158,95 @@ def main() -> int:
     return 0
 
 
+FP_MIN_GAIN_MS = float(os.environ.get("BR_FP_MIN_GAIN", "4000"))
+FP_TIMEOUT = float(os.environ.get("BR_FP_TIMEOUT", "40"))
+
+
+def narrow_definitions(plans, maps, duration_ms, verify, start) -> None:
+    """Class-level changes: fingerprint the patched tree's classes and keep
+    only tests that read an attribute whose value changed (selector/attrs.py).
+    Only where the class-level tests are worth more than a fingerprint."""
+    from selector import attrs as attr_rule
+    from selector import pack as packing
+
+    index = attr_rule.AttrIndex(maps.attr, maps)
+
+    def cost(mask: int) -> int:
+        nums = []
+        while mask:
+            low = mask & -mask
+            nums.append(low.bit_length() - 1)
+            mask ^= low
+        if not nums:
+            return 0
+        return packing.cost_ms(packing.pack(nums, duration_ms), duration_ms)
+
+    todo = []
+    for cid, plan in plans.items():
+        if plan.everything or plan.unverifiable or not plan.def_mask or not plan.defs_in_package:
+            continue
+        low = attr_rule.lower_bound(index, plan.def_targets)
+        if low is None:
+            continue
+        full = cost(plan.candidates | plan.certain)
+        gain = full - cost(plan.base_candidates | plan.certain | low)
+        if gain >= FP_MIN_GAIN_MS:
+            todo.append((gain, cid))
+    todo.sort(reverse=True)
+    pending = deque(cid for _, cid in todo)
+    active: dict = {}
+    deadline = time.monotonic() + min(60.0, max(0.0, BUDGET * 0.35 - (time.monotonic() - start)))
+    while pending or active:
+        while pending and len(active) < max(1, WORKERS) and time.monotonic() < deadline:
+            cid = pending.popleft()
+            plan = plans[cid]
+            try:
+                farm = verify.build_tree(PRISTINE, plan.files, TMP)
+            except Exception:  # noqa: BLE001
+                continue
+            out = str(farm) + ".fp.json"
+            proc = attr_rule.start_fingerprint(str(APP), str(farm), out, index.unstable)
+            active[cid] = (proc, farm, out, time.monotonic())
+        if not active:
+            break
+        time.sleep(0.05)
+        for cid, (proc, farm, out, t0) in list(active.items()):
+            timed_out = time.monotonic() - t0 > FP_TIMEOUT
+            if proc.poll() is None and not timed_out:
+                continue
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            del active[cid]
+            try:
+                if proc.returncode == 0 and os.path.exists(out):
+                    new = json.loads(Path(out).read_text())
+                    from selector import fingerprint as fpmod
+                    delta = fpmod.diff(index.fp, new)
+                    mask, why = attr_rule.refine(index, delta, plans[cid].changed_lines)
+                    plan = plans[cid]
+                    if mask is None:
+                        log(f"{cid}: class-level change kept as is ({why})")
+                    else:
+                        before = bin(plan.def_mask).count("1")
+                        plan.narrow_definitions(mask)
+                        plan.import_check.clear()  # every module imported fine
+                        plan.reasons.append(f"class state changed: {why or 'nothing'} -> "
+                                            f"{bin(mask).count('1')} readers (was {before})")
+                        log(f"{cid}: class-level change narrowed {before} -> {bin(mask).count('1')}: {why}")
+                else:
+                    log(f"{cid}: fingerprint failed (rc={proc.returncode}{', timeout' if timed_out else ''})")
+            except Exception:  # noqa: BLE001
+                log(f"{cid}: narrowing crashed\n{traceback.format_exc()}")
+            finally:
+                for f in (out, out + ".unstable.json", out + ".tmp"):
+                    try:
+                        os.unlink(f)
+                    except OSError:
+                        pass
+                verify.remove_tree(farm)
+
+
 def run_jobs(jobs, plans, by_number, maps, verify, clock, bits) -> dict[str, set[int]]:
     """Run verification jobs as forked children, at most WORKERS at a time.
     Each job: optional import check, then the selected tests. Anything that
@@ -182,8 +273,18 @@ def run_jobs(jobs, plans, by_number, maps, verify, clock, bits) -> dict[str, set
             return
         files = sorted({t["file"] for t in candidates})
         est = sum(maps.run_s.get(t["number"], t["seconds"]) for t in candidates)
-        wall = max(5.0, min(clock.left() - 10, 30 + 4 * est))
-        pid = verify.fork_tests(job["farm"], [t["id"] for t in candidates], files, PER_TEST_TIMEOUT)
+        subsets = {}
+        timeout = PER_TEST_TIMEOUT
+        for n, q in job.get("subsets", {}).items():
+            sm = maps.split[n]
+            subsets[sm.nodeid] = {"method": sm.method, "attr": sm.attr,
+                                  "keep": [i for i in range(sm.n) if q >> i & 1]}
+            est += sm.cost(q) - maps.run_s.get(n, 0.0)
+            timeout = max(timeout, 3 * sm.cost(q) + 10)
+        # A run that overstays its estimate (an infinite loop, say) is killed and
+        # every candidate counts as failing, so a tight deadline is always safe.
+        wall = max(4.0, min(clock.left() - 10, 4 + 3 * est))
+        pid = verify.fork_tests(job["farm"], [t["id"] for t in candidates], files, timeout, subsets)
         job.update(stage="tests", deadline=time.monotonic() + wall, t0=time.monotonic())
         active[pid] = job
 
@@ -201,7 +302,7 @@ def run_jobs(jobs, plans, by_number, maps, verify, clock, bits) -> dict[str, set
         if job["plan"].import_check:
             mods = sorted(job["plan"].import_check)
             pid = verify.fork_import_check(job["farm"], mods)
-            job.update(stage="import", modules=mods, deadline=time.monotonic() + 60)
+            job.update(stage="import", modules=mods, deadline=time.monotonic() + 15)
             active[pid] = job
         else:
             start_tests(job)
@@ -231,8 +332,9 @@ def run_jobs(jobs, plans, by_number, maps, verify, clock, bits) -> dict[str, set
 
     while pending or active:
         while pending and len(active) < max(1, WORKERS):
-            cid, mask = pending.popleft()
-            start({"cid": cid, "plan": plans[cid], "tests": bits(mask), "farm": None})
+            cid, mask, subsets = pending.popleft()
+            start({"cid": cid, "plan": plans[cid], "tests": bits(mask), "farm": None,
+                   "subsets": subsets})
         if not active:
             continue
         pid, _status = os.waitpid(-1, os.WNOHANG)

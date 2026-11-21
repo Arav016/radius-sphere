@@ -79,12 +79,39 @@ def pytest_collection_modifyitems(session, config, items):
     path = os.environ.get("BR_SELECT")
     if not path:
         return
+    _apply_subsets(items)
     keep = set(open(path).read().split("\n")) - {""}
     selected = [item for item in items if item.nodeid in keep]
     removed = [item for item in items if item.nodeid not in keep]
     if removed:
         config.hook.pytest_deselected(items=removed)
     items[:] = selected
+
+
+_SUBSETS: dict = {}
+
+
+def _apply_subsets(items) -> None:
+    """$BR_SUBSET = {nodeid: {"method", "attr", "keep"}}: run a looped test
+    (one that iterates over a class-level list of queries) on the listed query
+    indices only. Applied in pytest_runtest_call, after setUpClass has built
+    the list: the list is narrowed on that test's own instance, so other tests
+    of the class see the full list, and the test's own code does the executing
+    and comparing. If it cannot be applied the test simply runs in full."""
+    raw = os.environ.get("BR_SUBSET")
+    if raw:
+        _SUBSETS.update(json.loads(raw))
+
+
+def pytest_runtest_call(item):
+    spec = _SUBSETS.get(item.nodeid)
+    if not spec:
+        return
+    instance = getattr(item, "instance", None)
+    full = getattr(type(instance), spec["attr"], None) if instance is not None else None
+    if not isinstance(full, list):
+        return
+    setattr(instance, spec["attr"], [full[i] for i in spec["keep"] if i < len(full)])
 
 
 def pytest_runtest_logreport(report):
