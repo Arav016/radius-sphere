@@ -43,6 +43,11 @@ Two more whole-suite recordings, each of one run on the pinned commit:
    - DuckDB is capped to one thread. CPU is charged, and results don't depend on either setting.
    Class-level changes worth more than about 4 s of tests are first **narrowed** ([selector/attrs.py](selector/attrs.py)). The patched tree is fingerprinted in a fresh interpreter, and the diff against the pinned commit lists every class attribute whose post-import value changed, including what metaclasses and class bodies derived from the edit. Only tests that read one of those attributes, through that class or a subclass, are kept. Anything the diff cannot vouch for keeps the old rule. That covers changed module-level data, added or removed classes, failed imports, uninstrumented names, method objects that changed without a matching code change, and reads during collection.
 4. **Include the heavy candidates** without running them. These are tests of a second or more, where running them here costs as much as including them.
+   **Heavy-test bet (a calculated risk, not a proof):** tests of 3 s or more are dropped when a sample of the light candidates shows no broad breakage ([selector/policy.py](selector/policy.py) `_bet`).
+   - **The sample:** light tests from the heavy tests' own files come first, then the files cheapest to collect, within about 3 s of CPU. The budget uses measured start and per-file collection costs from [map/collect_cost.json](map/collect_cost.json).
+   - **When the heavy tests stay in:** a sampled test next to a heavy one fails; 3% or more of a sample of at least 30 fails; an import breaks; or the run is incomplete.
+   - **What never changes:** light candidates outside the sample are always included.
+   - **Why:** on every labelled commit we have, a heavy test failed only alongside light failures, concentrated in its own file and in at least 14% of the sample. Set `BR_BET_SECONDS=off` to disable the bet.
 5. **Split the tests across workers** to minimize the busiest worker plus 2 s per worker ([selector/pack.py](selector/pack.py)).
 
 Every failure mode degrades toward running *more* tests:

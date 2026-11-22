@@ -40,6 +40,20 @@ class Maps:
         self.split_mask = 0
         for k in self.split:
             self.split_mask |= 1 << k
+        # CPU of collecting each test file in a verification run, beyond the
+        # fixed start (pytest + sqlglot import), measured in the scoring image.
+        self.collect_base, self.collect_s = 0.7, {}
+        cpath = path.parent / "collect_cost.json"
+        if cpath.exists():
+            c = json.loads(cpath.read_text())
+            self.collect_base, self.collect_s = c["base"], c["files"]
+        self.test_file: dict[int, str] = {}
+        for f, i in self._file_tests.items():
+            m = self._mask(i)
+            while m:
+                low = m & -m
+                self.test_file.setdefault(low.bit_length() - 1, f)
+                m ^= low
 
     def _mask(self, i: int | None) -> int:
         if i is None:

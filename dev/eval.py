@@ -114,6 +114,10 @@ def main() -> None:
     overhead = float(next((a.split("=")[1] for a in sys.argv if a.startswith("--overhead=")), 1.5))
     p_pass = float(next((a.split("=")[1] for a in sys.argv if a.startswith("--ppass=")), 0.5))
     max_run = float(next((a.split("=")[1] for a in sys.argv if a.startswith("--maxrun=")), 8.0))
+    bet_arg = next((a.split("=")[1] for a in sys.argv if a.startswith("--bet=")), "3.0")
+    bet_ms = None if bet_arg == "off" else int(float(bet_arg) * 1000)
+    bet_budget = float(next((a.split("=")[1] for a in sys.argv if a.startswith("--betbudget=")), 3.0))
+    bet_misses = bets = bets_won = 0
     costs = policy.Costs(overhead, p_pass, max_run)
     tests_path = ROOT / "blast-radius-sample" / "sample" / "tests.json"
     tests = json.loads(tests_path.read_text())["tests"]
@@ -143,12 +147,34 @@ def main() -> None:
             selected = set(durations)
             verify_set = []
         else:
-            include, verify_set, subsets = policy.choose(plan, maps, dms, costs, unknown)
+            include, verify_set, subsets, bet = policy.choose(plan, maps, dms, costs, unknown, bet_ms, bet_budget)
             run_s = dict(maps.run_s)
             for n, q in subsets.items():
                 run_s[n] = maps.split[n].cost(q)
             selected = set(include) | (set(verify_set) & failing)
-            missed = failing - set(include) - set(verify_set)
+            if bet:
+                bets += 1
+                light_fail = sorted(set(verify_set) & failing)
+                keep = policy.bet_keeps_heavy(set(verify_set), set(light_fail), bet, maps)
+                if keep and len(verify_set) < policy.BET_NARROW_N:
+                    selected |= set(bet)
+                    # exit-first in collection (= number) order: cpu up to the first failure
+                    order = sorted(verify_set)
+                    first = order.index(light_fail[0])
+                    selected |= set(order[first:])
+                    verify_set = order[: first + 1]
+                elif keep:
+                    selected |= set(bet)
+                else:
+                    bets_won += 1
+                    lost = set(bet) & failing
+                    if lost:
+                        bet_misses += 1
+                        print(f"BET MISS {cid}: heavy failing alone {[by_number[n]['id'] for n in lost]}")
+                if verbose:
+                    print(f"  bet {cid}: heavy={len(bet)} light={len(verify_set)} "
+                          f"light_fail={len(light_fail)} -> {'heavy kept' if keep else 'heavy dropped'}")
+            missed = failing - selected
             if missed:
                 misses += 1
                 print(f"MISS {cid}: {len(missed)} tests not candidates: "
@@ -158,7 +184,9 @@ def main() -> None:
         light_cands = set(verify_set)
         sim = pack.cost_ms(pack.pack(sorted(selected), dms), dms)
         oracle = pack.cost_ms(pack.pack(sorted(failing), dms), dms)
-        vs = sum(run_s.get(n, 10.0) for n in light_cands) + (overhead if light_cands else 0)
+        vs = sum(run_s.get(n, 10.0) for n in light_cands)
+        if light_cands:  # measured start + per-file collection CPU of the run
+            vs += maps.collect_base + sum(maps.collect_s.get(f, 0.5) for f in {maps.test_file.get(n) for n in light_cands})
         if light_cands:
             jobs += 1
         tot_sim += sim
@@ -171,7 +199,8 @@ def main() -> None:
     n = len([c for c in labels if labels[c].get("failing") is not None])
     print(f"\ncommits={n} misses={misses} sim={tot_sim / 1000:.1f}s oracle={tot_oracle / 1000:.1f}s "
           f"verify_test_s={tot_verify:.1f} verify_jobs={jobs} "
-          f"est_total={(tot_sim / 1000) + tot_verify + 300 * misses:.1f}s")
+          f"est_total={(tot_sim / 1000) + tot_verify + 300 * misses:.1f}s "
+          f"bets={bets} won={bets_won} bet_misses={bet_misses}")
 
 
 if __name__ == "__main__":

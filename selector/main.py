@@ -33,6 +33,11 @@ OVERHEAD_S = float(os.environ.get("BR_OVERHEAD", "1.5"))
 P_PASS = float(os.environ.get("BR_PPASS", "0.5"))
 MAX_RUN_S = float(os.environ.get("BR_MAX_RUN", "8"))
 WORKERS = int(os.environ.get("BR_PARALLEL", "2"))
+# Heavy-test bet (see policy._bet): tests at least this long are dropped when
+# every light candidate passes here. "off" disables it.
+_BET = os.environ.get("BR_BET_SECONDS", "3.0")
+BET_MS = None if _BET == "off" else int(float(_BET) * 1000)
+BET_BUDGET = float(os.environ.get("BR_BET_BUDGET", "3.0"))  # CPU s of light evidence per commit
 
 
 def log(*args) -> None:
@@ -102,13 +107,17 @@ def main() -> int:
             if plan.everything:
                 answers[cid] = all_numbers
                 continue
-            include, to_verify, subsets = policy.choose(plan, maps, duration_ms, costs, unknown)
+            include, to_verify, subsets, bet = policy.choose(plan, maps, duration_ms, costs, unknown, BET_MS, BET_BUDGET)
             answers[cid] = include
+            if bet:
+                log(f"{cid}: bet - {len(bet)} heavy test(s) only if one of {len(to_verify)} light fails")
             verify_mask = 0
             for n in to_verify:
                 verify_mask |= 1 << n
             if not plan.unverifiable and (to_verify or plan.import_check):
-                jobs.append((cid, verify_mask, subsets))
+                jobs.append((cid, verify_mask, subsets, bet))
+            elif bet:  # cannot verify: the bet is off
+                answers[cid] = sorted(set(include) | set(bet) | set(to_verify))
             if subsets:
                 log(f"{cid}: verifying {len(subsets)} looped test(s) on a query subset: "
                     + ", ".join(f"{by_number[n]['id'].rsplit('::', 1)[1]}[{bin(q).count('1')}"
@@ -118,7 +127,7 @@ def main() -> int:
         jobs.sort(key=lambda job: -sum(maps.run_s.get(n, 1.0) for n in bits(job[1]) if n not in job[2]))
 
         third_party = set()
-        for cid, mask, _subsets in jobs:
+        for cid, mask, _subsets, _bet in jobs:
             files = {by_number[n]["file"] for n in bits(mask)}
             if files & {"tests/test_optimizer.py", "tests/test_executor.py"}:
                 third_party.add("duckdb")
@@ -261,7 +270,11 @@ def run_jobs(jobs, plans, by_number, maps, verify, clock, bits) -> dict[str, set
             out |= set(bits(maps.importers(path)))
         return out
 
+    from selector import policy
+
     def finish(job, failing: set[int]) -> None:
+        if job.get("bet") and policy.bet_keeps_heavy(set(job["tests"]), failing, job["bet"], maps):
+            failing = failing | set(job["bet"])  # broad breakage (or unknown): keep heavy tests
         results[job["cid"]] = failing
         if job.get("farm") is not None:
             verify.remove_tree(job["farm"])
@@ -273,6 +286,7 @@ def run_jobs(jobs, plans, by_number, maps, verify, clock, bits) -> dict[str, set
             return
         files = sorted({t["file"] for t in candidates})
         est = sum(maps.run_s.get(t["number"], t["seconds"]) for t in candidates)
+        est += maps.collect_base + sum(maps.collect_s.get(f, 0.5) for f in files)
         subsets = {}
         timeout = PER_TEST_TIMEOUT
         for n, q in job.get("subsets", {}).items():
@@ -284,7 +298,8 @@ def run_jobs(jobs, plans, by_number, maps, verify, clock, bits) -> dict[str, set
         # A run that overstays its estimate (an infinite loop, say) is killed and
         # every candidate counts as failing, so a tight deadline is always safe.
         wall = max(4.0, min(clock.left() - 10, 4 + 3 * est))
-        pid = verify.fork_tests(job["farm"], [t["id"] for t in candidates], files, timeout, subsets)
+        pid = verify.fork_tests(job["farm"], [t["id"] for t in candidates], files, timeout, subsets,
+                                exitfirst=bool(job.get("bet")) and len(candidates) < policy.BET_NARROW_N)
         job.update(stage="tests", deadline=time.monotonic() + wall, t0=time.monotonic())
         active[pid] = job
 
@@ -332,9 +347,9 @@ def run_jobs(jobs, plans, by_number, maps, verify, clock, bits) -> dict[str, set
 
     while pending or active:
         while pending and len(active) < max(1, WORKERS):
-            cid, mask, subsets = pending.popleft()
+            cid, mask, subsets, bet = pending.popleft()
             start({"cid": cid, "plan": plans[cid], "tests": bits(mask), "farm": None,
-                   "subsets": subsets})
+                   "subsets": subsets, "bet": bet})
         if not active:
             continue
         pid, _status = os.waitpid(-1, os.WNOHANG)
