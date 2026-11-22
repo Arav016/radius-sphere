@@ -35,7 +35,7 @@ MAX_RUN_S = float(os.environ.get("BR_MAX_RUN", "8"))
 WORKERS = int(os.environ.get("BR_PARALLEL", "2"))
 # Heavy-test bet (see policy._bet): tests at least this long are dropped when
 # every light candidate passes here. "off" disables it.
-_BET = os.environ.get("BR_BET_SECONDS", "3.0")
+_BET = os.environ.get("BR_BET_SECONDS", "off")
 BET_MS = None if _BET == "off" else int(float(_BET) * 1000)
 BET_BUDGET = float(os.environ.get("BR_BET_BUDGET", "3.0"))  # CPU s of light evidence per commit
 

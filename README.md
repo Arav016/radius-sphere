@@ -47,7 +47,7 @@ Two more whole-suite recordings, each of one run on the pinned commit:
    - **The sample:** light tests from the heavy tests' own files come first, then the files cheapest to collect, within about 3 s of CPU. The budget uses measured start and per-file collection costs from [map/collect_cost.json](map/collect_cost.json).
    - **When the heavy tests stay in:** a sampled test next to a heavy one fails; 3% or more of a sample of at least 30 fails; an import breaks; or the run is incomplete.
    - **What never changes:** light candidates outside the sample are always included.
-   - **Why:** on every labelled commit we have, a heavy test failed only alongside light failures, concentrated in its own file and in at least 14% of the sample. Set `BR_BET_SECONDS=off` to disable the bet.
+   - **Why:** on every labelled commit we have, a heavy test failed only alongside light failures, concentrated in its own file and in at least 14% of the sample. **Off by default:** on the practice board it missed a commit (a heavy test failed while its sample looked clean). Set `BR_BET_SECONDS=3` to enable it.
 5. **Split the tests across workers** to minimize the busiest worker plus 2 s per worker ([selector/pack.py](selector/pack.py)).
 
 Every failure mode degrades toward running *more* tests:
