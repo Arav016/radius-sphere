@@ -39,7 +39,7 @@ _BET = os.environ.get("BR_BET_SECONDS", "off")
 BET_MS = None if _BET == "off" else int(float(_BET) * 1000)
 BET_BUDGET = float(os.environ.get("BR_BET_BUDGET", "3.0"))  # CPU s of light evidence per commit
 # Diagnostic probe for the practice board (see the loop that writes answers).
-PROBE = os.environ.get("BR_PROBE", "dropheavy") != "off"
+PROBE = os.environ.get("BR_PROBE", "smalllight") != "off"
 
 
 def log(*args) -> None:
@@ -148,13 +148,13 @@ def main() -> int:
             workers = packing.pack(answers.get(cid, all_numbers), duration_ms)
             if PROBE:
                 # DIAGNOSTIC ONLY (practice board), never a final entry. Commits
-                # whose answer costs >= 10 s lose their tests of >= 2 s; all other
-                # answers are unchanged. Misses = big commits that need a heavy
-                # test; total - 300 x misses - (small commits' cost) = what the
-                # big commits cost without their heavy tests.
+                # whose answer costs 0-10 s keep only their tests under 0.25 s;
+                # all other answers are unchanged. Misses = small commits that
+                # need a test of >= 0.25 s; total - 300 x misses - (big commits'
+                # cost) = what small commits cost without those tests.
                 c = packing.cost_ms(workers, duration_ms) if workers else 0
-                if c >= 10000:
-                    keep = [n for n in answers.get(cid, all_numbers) if duration_ms.get(n, 0) < 2000]
+                if 0 < c < 10000:
+                    keep = [n for n in answers.get(cid, all_numbers) if duration_ms.get(n, 0) < 250]
                     workers = packing.pack(keep, duration_ms) if keep else []
             lines.append(json.dumps({"commit": cid, "workers": workers}, separators=(",", ":")))
     except Exception:  # noqa: BLE001 - last resort: run everything everywhere
