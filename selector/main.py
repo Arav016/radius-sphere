@@ -38,6 +38,9 @@ WORKERS = int(os.environ.get("BR_PARALLEL", "2"))
 _BET = os.environ.get("BR_BET_SECONDS", "off")
 BET_MS = None if _BET == "off" else int(float(_BET) * 1000)
 BET_BUDGET = float(os.environ.get("BR_BET_BUDGET", "3.0"))  # CPU s of light evidence per commit
+# Diagnostic probe for the practice board (see the loop that writes answers).
+_PROBE = os.environ.get("BR_PROBE_BELOW", "10")
+PROBE_BELOW_MS = None if _PROBE == "off" else int(float(_PROBE) * 1000)
 
 
 def log(*args) -> None:
@@ -144,6 +147,13 @@ def main() -> int:
         lines = []
         for cid in commit_ids:
             workers = packing.pack(answers.get(cid, all_numbers), duration_ms)
+            if PROBE_BELOW_MS is not None:
+                # DIAGNOSTIC ONLY (practice board): empty answer for commits whose
+                # answer costs less than the threshold, to measure what they cost
+                # and how many of them break something. Never a final entry.
+                c = packing.cost_ms(workers, duration_ms) if workers else 0
+                if 0 < c < PROBE_BELOW_MS:
+                    workers = []
             lines.append(json.dumps({"commit": cid, "workers": workers}, separators=(",", ":")))
     except Exception:  # noqa: BLE001 - last resort: run everything everywhere
         log(f"selector crashed, falling back to all tests\n{traceback.format_exc()}")
