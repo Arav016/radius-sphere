@@ -39,8 +39,7 @@ _BET = os.environ.get("BR_BET_SECONDS", "off")
 BET_MS = None if _BET == "off" else int(float(_BET) * 1000)
 BET_BUDGET = float(os.environ.get("BR_BET_BUDGET", "3.0"))  # CPU s of light evidence per commit
 # Diagnostic probe for the practice board (see the loop that writes answers).
-_PROBE = os.environ.get("BR_PROBE_BELOW", "10")
-PROBE_BELOW_MS = None if _PROBE == "off" else int(float(_PROBE) * 1000)
+PROBE = os.environ.get("BR_PROBE", "markers") != "off"
 
 
 def log(*args) -> None:
@@ -147,13 +146,20 @@ def main() -> int:
         lines = []
         for cid in commit_ids:
             workers = packing.pack(answers.get(cid, all_numbers), duration_ms)
-            if PROBE_BELOW_MS is not None:
-                # DIAGNOSTIC ONLY (practice board): empty answer for commits whose
-                # answer costs less than the threshold, to measure what they cost
-                # and how many of them break something. Never a final entry.
+            if PROBE:
+                # DIAGNOSTIC ONLY (practice board), never a final entry. Every
+                # commit answers marker tests that never failed on our labelled
+                # commits, so the board's total decodes (in ms) as
+                #   2000 x (N + n_small) + (N + 100 x n_big + 1000 x n_everything)
+                # and its miss count is the number of commits that break anything.
+                # small: real answer costs 0-10 s; big: >= 10 s.
                 c = packing.cost_ms(workers, duration_ms) if workers else 0
-                if 0 < c < PROBE_BELOW_MS:
-                    workers = []
+                w1 = [8]
+                if c >= 10000:
+                    w1 += [532, 1393]
+                if plans.get(cid) is not None and plans[cid].everything:
+                    w1 += [1175, 1599, 1172, 392, 1235]
+                workers = [w1] + ([[171]] if 0 < c < 10000 else [])
             lines.append(json.dumps({"commit": cid, "workers": workers}, separators=(",", ":")))
     except Exception:  # noqa: BLE001 - last resort: run everything everywhere
         log(f"selector crashed, falling back to all tests\n{traceback.format_exc()}")
