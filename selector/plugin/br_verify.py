@@ -101,9 +101,82 @@ def _apply_subsets(items) -> None:
     raw = os.environ.get("BR_SUBSET")
     if raw:
         _SUBSETS.update(json.loads(raw))
+    raw = os.environ.get("BR_PROXY")
+    if raw:
+        _PROXIES.update(json.loads(raw))
+
+
+# --- Proxies: a scaled-down copy of a heavy test (same assertions, same code
+# paths, smaller input). A RISK, not a proof: a pass is taken as the heavy
+# test passing. A failure, error or crash of the proxy counts as the heavy
+# test failing, so it is then included.
+_PROXIES: dict = {}
+
+
+def _proxy_max_nodes(tc):
+    # tests/test_parser.py::TestParser::test_max_nodes with width 200 instead
+    # of 10000 (about 40k nodes instead of 2M) and limits scaled to match.
+    from sqlglot import exp, parse_one
+    from sqlglot.errors import ParseError
+
+    tc.assertIsInstance(parse_one("SELECT 1", max_nodes=1_000_000), exp.Select)
+    cols = [f"col{i}" for i in range(500)]
+    sql = f"SELECT {','.join(cols)} FROM t"
+    tc.assertIsInstance(parse_one(sql, max_nodes=1_000_000), exp.Select)
+    width, depth = 200, 100
+    expr = "x" + "=x" * depth
+    sql = f"SELECT {','.join(expr for _ in range(width))}"
+    with tc.assertRaises(ParseError) as ctx:
+        parse_one(sql, max_nodes=20_000)
+    tc.assertIn("Maximum number of AST nodes", str(ctx.exception))
+    with tc.assertRaises(ParseError) as ctx:
+        parse_one(sql, max_nodes=5_000)
+    tc.assertIn("(5000)", str(ctx.exception))
+    with tc.assertRaises(ParseError):
+        parse_one("SELECT " + ",".join(f"x={i}" for i in range(100)), max_nodes=5)
+    tc.assertIsInstance(parse_one("SELECT 1, 2, 3"), exp.Select)
+    # The same query shape just under a generous limit must still parse.
+    small = f"SELECT {','.join(expr for _ in range(20))}"
+    tc.assertIsInstance(parse_one(small, max_nodes=1_000_000), exp.Select)
+
+
+def _proxy_generator_memory(tc):
+    # tests/test_generator.py::TestGenerator::test_generator_memory with 20
+    # warm-up and 200 measured instantiations per dialect instead of 100 and
+    # 1000: a leak of 8 bytes or more per generator still exceeds 1024.
+    import gc
+    import tracemalloc
+
+    from sqlglot.dialects import Dialect, Dialects
+
+    for name in Dialects:
+        dialect = Dialect.get_or_raise(name)
+        for _ in range(20):
+            dialect.generator()
+        gc.collect()
+        tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            for _ in range(200):
+                dialect.generator()
+            gc.collect()
+            after = tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+        tc.assertLess(after - before, 1024, name)
+
+
+PROXY_FUNCS = {"max_nodes": _proxy_max_nodes, "generator_memory": _proxy_generator_memory}
 
 
 def pytest_runtest_call(item):
+    name = _PROXIES.get(item.nodeid)
+    if name:
+        fn = PROXY_FUNCS.get(name)
+        tc = getattr(item, "instance", None)
+        if fn is not None and tc is not None:
+            item.runtest = lambda: fn(tc)  # an exception fails the item
+        return
     spec = _SUBSETS.get(item.nodeid)
     if not spec:
         return

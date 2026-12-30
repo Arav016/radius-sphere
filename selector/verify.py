@@ -214,7 +214,8 @@ def _child_env(farm: Path, extra: dict) -> None:
 
 
 def fork_tests(farm: Path, test_ids: list[str], test_files: list[str],
-               per_test_timeout: float, subsets: dict | None = None, exitfirst: bool = False) -> int:
+               per_test_timeout: float, subsets: dict | None = None, proxies: dict | None = None,
+               exitfirst: bool = False) -> int:
     """Start a child that runs the tests; returns its pid. Results land in
     farm/.br_out.json (read them with read_result). subsets: {nodeid:
     {"method", "attr", "keep"}} runs a looped test on part of its queries."""
@@ -223,6 +224,8 @@ def fork_tests(farm: Path, test_ids: list[str], test_files: list[str],
     extra = {"BR_SELECT": str(select), "BR_OUT": str(farm / ".br_out.json")}
     if subsets:
         extra["BR_SUBSET"] = json.dumps(subsets)
+    if proxies:
+        extra["BR_PROXY"] = json.dumps(proxies)  # {nodeid: proxy name}
     pid = os.fork()
     if pid:
         return pid

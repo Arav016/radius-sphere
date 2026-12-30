@@ -38,8 +38,15 @@ WORKERS = int(os.environ.get("BR_PARALLEL", "2"))
 _BET = os.environ.get("BR_BET_SECONDS", "off")
 BET_MS = None if _BET == "off" else int(float(_BET) * 1000)
 BET_BUDGET = float(os.environ.get("BR_BET_BUDGET", "3.0"))  # CPU s of light evidence per commit
-# Diagnostic probe for the practice board (see the loop that writes answers).
-PROBE = os.environ.get("BR_PROBE", "smalllight") != "off"
+# Heavy-test proxies (a calculated risk, see policy.choose and the verify
+# plugin): a heavy test is verified through a scaled-down copy of itself and
+# included only if that fails. "off" includes heavy tests whole as before.
+PROXIES_ON = os.environ.get("BR_PROXIES", "on") != "off"
+# nodeid -> (proxy name, CPU seconds of running it here)
+HEAVY_PROXIES = {
+    "tests/test_parser.py::TestParser::test_max_nodes": ("max_nodes", 1.2),
+    "tests/test_generator.py::TestGenerator::test_generator_memory": ("generator_memory", 2.4),
+}
 
 
 def log(*args) -> None:
@@ -104,12 +111,16 @@ def main() -> int:
                 narrow_definitions(plans, maps, duration_ms, verify, start)
             except Exception:  # noqa: BLE001 - keep the plans as they are
                 log(f"definition narrowing crashed\n{traceback.format_exc()}")
+        proxies = None
+        if PROXIES_ON:
+            proxies = {t["number"]: HEAVY_PROXIES[t["id"]] for t in tests if t["id"] in HEAVY_PROXIES}
         jobs = []
         for cid, plan in plans.items():
             if plan.everything:
                 answers[cid] = all_numbers
                 continue
-            include, to_verify, subsets, bet = policy.choose(plan, maps, duration_ms, costs, unknown, BET_MS, BET_BUDGET)
+            include, to_verify, subsets, bet = policy.choose(plan, maps, duration_ms, costs, unknown, BET_MS, BET_BUDGET,
+                                                             proxies)
             answers[cid] = include
             if bet:
                 log(f"{cid}: bet - {len(bet)} heavy test(s) only if one of {len(to_verify)} light fails")
@@ -121,9 +132,9 @@ def main() -> int:
             elif bet:  # cannot verify: the bet is off
                 answers[cid] = sorted(set(include) | set(bet) | set(to_verify))
             if subsets:
-                log(f"{cid}: verifying {len(subsets)} looped test(s) on a query subset: "
-                    + ", ".join(f"{by_number[n]['id'].rsplit('::', 1)[1]}[{bin(q).count('1')}"
-                                f"/{maps.split[n].n}]" for n, q in subsets.items()))
+                log(f"{cid}: verifying {len(subsets)} heavy test(s) on a subset or proxy: "
+                    + ", ".join(f"{by_number[n]['id'].rsplit('::', 1)[1]}[{q if isinstance(q, str) else bin(q).count('1')}"
+                                f"/{'proxy' if isinstance(q, str) else maps.split[n].n}]" for n, q in subsets.items()))
 
         clock = verify.Clock(BUDGET - (time.monotonic() - start))
         jobs.sort(key=lambda job: -sum(maps.run_s.get(n, 1.0) for n in bits(job[1]) if n not in job[2]))
@@ -146,16 +157,6 @@ def main() -> int:
         lines = []
         for cid in commit_ids:
             workers = packing.pack(answers.get(cid, all_numbers), duration_ms)
-            if PROBE:
-                # DIAGNOSTIC ONLY (practice board), never a final entry. Commits
-                # whose answer costs 0-10 s keep only their tests under 0.25 s;
-                # all other answers are unchanged. Misses = small commits that
-                # need a test of >= 0.25 s; total - 300 x misses - (big commits'
-                # cost) = what small commits cost without those tests.
-                c = packing.cost_ms(workers, duration_ms) if workers else 0
-                if 0 < c < 10000:
-                    keep = [n for n in answers.get(cid, all_numbers) if duration_ms.get(n, 0) < 250]
-                    workers = packing.pack(keep, duration_ms) if keep else []
             lines.append(json.dumps({"commit": cid, "workers": workers}, separators=(",", ":")))
     except Exception:  # noqa: BLE001 - last resort: run everything everywhere
         log(f"selector crashed, falling back to all tests\n{traceback.format_exc()}")
@@ -299,9 +300,14 @@ def run_jobs(jobs, plans, by_number, maps, verify, clock, bits) -> dict[str, set
         files = sorted({t["file"] for t in candidates})
         est = sum(maps.run_s.get(t["number"], t["seconds"]) for t in candidates)
         est += maps.collect_base + sum(maps.collect_s.get(f, 0.5) for f in files)
-        subsets = {}
+        subsets, proxied = {}, {}
         timeout = PER_TEST_TIMEOUT
         for n, q in job.get("subsets", {}).items():
+            if isinstance(q, str):
+                proxied[by_number[n]["id"]] = q
+                est += HEAVY_PROXIES[by_number[n]["id"]][1] - maps.run_s.get(n, 0.0)
+                timeout = max(timeout, 30)
+                continue
             sm = maps.split[n]
             subsets[sm.nodeid] = {"method": sm.method, "attr": sm.attr,
                                   "keep": [i for i in range(sm.n) if q >> i & 1]}
@@ -310,7 +316,7 @@ def run_jobs(jobs, plans, by_number, maps, verify, clock, bits) -> dict[str, set
         # A run that overstays its estimate (an infinite loop, say) is killed and
         # every candidate counts as failing, so a tight deadline is always safe.
         wall = max(4.0, min(clock.left() - 10, 4 + 3 * est))
-        pid = verify.fork_tests(job["farm"], [t["id"] for t in candidates], files, timeout, subsets,
+        pid = verify.fork_tests(job["farm"], [t["id"] for t in candidates], files, timeout, subsets, proxied,
                                 exitfirst=bool(job.get("bet")) and len(candidates) < policy.BET_NARROW_N)
         job.update(stage="tests", deadline=time.monotonic() + wall, t0=time.monotonic())
         active[pid] = job

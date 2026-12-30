@@ -118,6 +118,8 @@ def main() -> None:
     bet_ms = None if bet_arg == "off" else int(float(bet_arg) * 1000)
     bet_budget = float(next((a.split("=")[1] for a in sys.argv if a.startswith("--betbudget=")), 3.0))
     bet_misses = bets = bets_won = 0
+    proxies_on = "--proxies" in sys.argv  # assumes each proxy agrees with its test
+    proxied = proxied_fail = 0
     costs = policy.Costs(overhead, p_pass, max_run)
     tests_path = ROOT / "blast-radius-sample" / "sample" / "tests.json"
     tests = json.loads(tests_path.read_text())["tests"]
@@ -127,6 +129,11 @@ def main() -> None:
     labels = json.loads(labels_path.read_text())["commits"]
     maps = Maps(map_path)
     sel = Selector(maps, repo, heavy_s, durations, def_budget)
+    proxies = None
+    if proxies_on:
+        sys.path.insert(0, str(ROOT))
+        from selector.main import HEAVY_PROXIES
+        proxies = {t["number"]: HEAVY_PROXIES[t["id"]] for t in tests if t["id"] in HEAVY_PROXIES}
     unknown = 0
     for n in maps.missing + maps.failed_pristine:
         unknown |= 1 << n
@@ -147,10 +154,14 @@ def main() -> None:
             selected = set(durations)
             verify_set = []
         else:
-            include, verify_set, subsets, bet = policy.choose(plan, maps, dms, costs, unknown, bet_ms, bet_budget)
+            include, verify_set, subsets, bet = policy.choose(plan, maps, dms, costs, unknown, bet_ms, bet_budget,
+                                                              proxies)
             run_s = dict(maps.run_s)
             for n, q in subsets.items():
-                run_s[n] = maps.split[n].cost(q)
+                run_s[n] = proxies[n][1] if isinstance(q, str) else maps.split[n].cost(q)
+                if isinstance(q, str) or (proxies is not None and q != plan.split.get(n)):
+                    proxied += 1
+                    proxied_fail += n in failing
             selected = set(include) | (set(verify_set) & failing)
             if bet:
                 bets += 1
@@ -200,7 +211,7 @@ def main() -> None:
     print(f"\ncommits={n} misses={misses} sim={tot_sim / 1000:.1f}s oracle={tot_oracle / 1000:.1f}s "
           f"verify_test_s={tot_verify:.1f} verify_jobs={jobs} "
           f"est_total={(tot_sim / 1000) + tot_verify + 300 * misses:.1f}s "
-          f"bets={bets} won={bets_won} bet_misses={bet_misses}")
+          f"bets={bets} won={bets_won} bet_misses={bet_misses} proxied={proxied} proxied_failing={proxied_fail}")
 
 
 if __name__ == "__main__":

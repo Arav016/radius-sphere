@@ -40,12 +40,13 @@ def _sim(numbers: list[int], duration_ms: dict[int, int]) -> float:
 
 
 def choose(plan, maps, duration_ms: dict[int, int], costs: Costs, unknown: int = 0,
-           bet_ms: int | None = None, bet_budget_s: float = 3.0):
+           bet_ms: int | None = None, bet_budget_s: float = 3.0, proxies: dict | None = None):
     """Per-commit decision shared by main.py and dev/eval.py.
     Returns (include, verify, subsets, bet): subsets maps a looped giant test
     that is to be verified to the mask of its queries to run; bet lists heavy
     tests that join the answer only if some verified test fails (or the run
-    does not complete)."""
+    does not complete). proxies: {heavy test number: (proxy name, CPU s)}
+    enables heavy-test proxies; a subsets value that is a str names one."""
     candidates = plan.candidates
     if candidates or plan.certain:
         candidates |= unknown
@@ -64,16 +65,51 @@ def choose(plan, maps, duration_ms: dict[int, int], costs: Costs, unknown: int =
             return out
     run_s = maps.run_s
     subsets = {}
-    for n, q in plan.split.items():
-        if q == -1 or (plan.whole | plan.certain | unknown) >> n & 1 or not candidates >> n & 1:
+    fixed = plan.whole | plan.certain | unknown
+    # A proxy cannot stand in for a test that reads a changed data file, sees
+    # a module appear or vanish, or certainly fails; class-level changes are fine.
+    no_proxy = plan.base_whole | plan.certain | unknown
+    for n in sorted(maps.split):
+        if not candidates >> n & 1:
+            continue
+        q = -1 if fixed >> n & 1 else plan.split.get(n, -1)
+        sm = maps.split[n]
+        if proxies is not None and not no_proxy >> n & 1:
+            if q == -1 or sm.cost(q) > sm.setup_cpu + SPLIT_PROXY_S:
+                q = split_proxy(sm, q)  # a sample of its queries: a risk, not a proof
+        elif fixed >> n & 1:
+            continue
+        if q == -1:
             continue
         subsets[n] = q
+    for n, (name, cpu) in (proxies or {}).items():
+        if candidates >> n & 1 and not no_proxy >> n & 1 and n not in subsets:
+            subsets[n] = name  # a scaled-down copy of the heavy test: a risk, not a proof
     if subsets:
         run_s = dict(run_s)
         for n, q in subsets.items():
-            run_s[n] = maps.split[n].cost(q)
+            run_s[n] = proxies[n][1] if isinstance(q, str) else maps.split[n].cost(q)
     include, verify = decide(base, rest, duration_ms, run_s, costs, uncapped=set(subsets))
     return sorted(include), verify, {n: q for n, q in subsets.items() if n in verify}, []
+
+
+# Heavy-test proxies (main.py: BR_PROXIES). A looped heavy test whose change
+# cannot be pinned to a few cheap queries runs on a sample instead: the
+# cheapest queries that reach the change (or, when that is unknown, the
+# cheapest queries overall) up to SPLIT_PROXY_S of CPU beyond its setup.
+SPLIT_PROXY_S = 2.5
+
+
+def split_proxy(sm, q: int) -> int:
+    pool = [i for i in range(sm.n) if q == -1 or q >> i & 1]
+    pool.sort(key=lambda i: (sm.q_cpu[i], i))
+    keep, spent = 0, 0.0
+    for i in pool:
+        if keep and spent + sm.q_cpu[i] > SPLIT_PROXY_S:
+            break
+        keep |= 1 << i
+        spent += sm.q_cpu[i]
+    return keep
 
 
 BET_MIN_SAMPLE = 3

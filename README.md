@@ -48,6 +48,11 @@ Two more whole-suite recordings, each of one run on the pinned commit:
    - **When the heavy tests stay in:** a sampled test next to a heavy one fails; 3% or more of a sample of at least 30 fails; an import breaks; or the run is incomplete.
    - **What never changes:** light candidates outside the sample are always included.
    - **Why:** on every labelled commit we have, a heavy test failed only alongside light failures, concentrated in its own file and in at least 14% of the sample. **Off by default:** on the practice board it missed a commit (a heavy test failed while its sample looked clean). Set `BR_BET_SECONDS=3` to enable it.
+   **Heavy-test proxies (a calculated risk, not a proof; on by default, `BR_PROXIES=off` disables them):** a heavy candidate is run here as a scaled-down copy of itself, with the same assertions on the same code paths and a smaller input. It joins the answer only if that copy fails, errors or does not finish.
+   - `test_max_nodes` (28.8 s): a 200-column query instead of 10,000, with the node limits scaled to match (about 1 s of CPU).
+   - `test_generator_memory` (6.7 s): 200 measured generator instantiations per dialect instead of 1,000, with the same 1 KB leak threshold.
+   - `test_execute_tpcds` (21.5 s): when the change can't be pinned to a few cheap queries, the cheapest queries that reach it (or the cheapest overall) run, about 2.5 s of CPU beyond setup.
+   - **Never proxied:** tests that read a changed data file, import a module that appears or disappears, or certainly fail.
 5. **Split the tests across workers** to minimize the busiest worker plus 2 s per worker ([selector/pack.py](selector/pack.py)).
 
 Every failure mode degrades toward running *more* tests:
